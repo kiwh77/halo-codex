@@ -14,7 +14,8 @@
     "locks.v1",
     "settings.v1",
     "settings.schema.v1",
-    "catalog.v1"
+    "catalog.v1",
+    "tasks.v1"
   ],
   "origins": ["https://chatgpt.com", "https://auth.openai.com"],
   "memory_mib": 128,

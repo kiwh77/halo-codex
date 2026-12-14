@@ -2,6 +2,7 @@
 //! lives in the modules below; dependencies run one way (see docs/architecture.md).
 
 mod account;
+mod activate;
 mod auth;
 mod chat;
 mod client;
@@ -39,7 +40,7 @@ fn metadata() -> Value {
         "id": PROVIDER, "label": "Halo Codex", "order": 46,
         "capabilities": {"chat": true, "stateful": true, "supports_default_model": false,
             "web_login":true,"refresh":true,"refresh_uses_account":true,"usage":true,
-            "model_refresh":true,"images":true},
+            "model_refresh":true,"images":true,"auto_activate":true,"checkin":true},
         "account_features": {
             "usage": true,
             "credit_detail": true,
@@ -47,6 +48,8 @@ fn metadata() -> Value {
             "identifier": ["accountId", "email", "loginName"],
             "expiry": ["expiresAt", "tokenExpiresAt"]
         },
+        "checkin": { "daily": false, "modes": [], "growth": false,
+            "description": "5 小时窗口自动激活：窗口可用时发一次最小请求开始计时，默认关闭。" },
         "default_models": models::fallback(),
         "settings_schema": config::schema(),
         "settings_group": { "label": "Halo Codex" }
@@ -109,6 +112,9 @@ fn handle(method: &str, mut params: Value) -> Result<Value> {
         "images.capabilities" => Ok(json!({ "generation": true, "editing": true })),
         "images.generate" => images::generate(&params, false),
         "images.edit" => images::generate(&params, true),
+        "tasks.list" => Ok(activate::tasks_list()),
+        "tasks.categories" => Ok(activate::tasks_categories()),
+        "tasks.run" => activate::run(&params),
         _ => Err(Error::unsupported()),
     }
 }

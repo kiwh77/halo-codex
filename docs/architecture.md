@@ -58,6 +58,23 @@
 5. `stream::Translator` 首个可见输出前才写 HTTP 头和 role chunk；因此上游在 `response.created` 之后、任何输出之前失败，宿主仍可换号重试。
 6. 正常结束：写入 finish chunk（含 usage）→ 诊断注释 → `data: [DONE]`。
 
+## 5 小时窗口自动激活
+
+宿主通过 `tasks.v1` 定时调度；插件申报 `codex-5h-activate`（维护类，**默认关闭**，默认每 10 分钟扫描一次）。任务由 `activate.rs` 执行，状态驱动，不是“按时刻硬激活”：
+
+1. 先读台账（`state` 的 `Scope::Account / codex5h-activation`）。若 `activeUntil > now`，说明本窗口已激活，直接返回“激活中”，**不发任何请求**。
+2. 到期或从未激活时读 `/wham/usage`，取 5 小时窗口（`limit_window_seconds == 18000`）。账号没有该窗口（周窗口/企业档）则跳过。
+3. 窗口已用尽（`used_percent >= 100`）：记录 `waiting` 与重置时间，等到 `reset_at` 再判断，期间不发请求。
+4. 窗口可用：发一次最小 `/codex/responses` 请求（`max_output_tokens` 默认 16，默认模型取当前目录第一个对话模型），把新窗口“激活”并开始计时；成功后记 `activeUntil = now + 5h`。
+5. 激活请求失败或回包含错误事件：记 `retry` 与 5 分钟后重试，**不把任务判红**。
+
+去重与安全：
+
+- **同一窗口最多激活一次**：以 `activeUntil` 为闸门，台账写入用 CAS（`revision`）；并发写失败只提示“以最新状态为准”。
+- 激活请求直连 `client::RESPONSES_URL`，**不经过 `chat::forward` 的流式通道**，不会向客户端写 SSE。
+- `usage.query` 追加只读字段 `activation`（`windowResetsAt` / `usedPercent` / `remainingPercent` / `exhausted` / `state` / `lastActivatedAt`），不影响既有字段。
+- 默认关闭即不申报启用：`tasks.list` 里 `enabled: false`，由宿主界面开关；关闭时不会消耗额度。
+
 ## 不变量
 
 - **只有正常完成才写 `[DONE]`。** `stream.rs` 从不写它；`chat::forward` 只在 `drive` 返回 `Finish` 时写。所有异常路径都返回错误，客户端看到的是没有 `[DONE]` 的截断流，不会把半截回答当成完整结果。
@@ -66,6 +83,7 @@
 - **错误码只在 `codes.rs` 定义**，每个码属于一个分类（auth / request / transport / protocol / resource / image）；上游原样透传的码归为 `upstream`。
 - **所有上游调用使用同一套身份头**（`client::identity`），chat 使用聊天 originator，其余后端调用使用 Codex CLI 身份。
 - **诊断不含秘密**：只记录 id、模型、传输、字节数、事件数、工具数、耗时、结局与结束原因。
+- **自动激活默认关闭且按窗口去重**：台账按 `activeUntil` 防重复，失败只报“稍后重试”，绝不把半成品当成功。
 
 ## 可观测性
 

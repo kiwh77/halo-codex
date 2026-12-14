@@ -113,7 +113,102 @@ pub fn query() -> Result<Value> {
     }
     let mut parsed = parse(&report)?;
     merge_subscription(&mut parsed, subscription);
+    // Read-only activation status, added only when a 5-hour window exists so
+    // accounts without one keep the original usage response shape.
+    if let Some(activation) = activation_summary(&report) {
+        parsed["activation"] = activation;
+    }
     Ok(parsed)
+}
+
+fn activation_summary(report: &Value) -> Option<Value> {
+    let window = five_hour(report)?;
+    let ledger = crate::activate::read_ledger().unwrap_or(Value::Null);
+    let mut summary = json!({
+        "windowResetsAt": window.resets_at,
+        "usedPercent": window.used_percent,
+        "remainingPercent": window.remaining_percent,
+        "exhausted": window.exhausted(),
+    });
+    if let Some(state) = ledger.get("state") {
+        summary["state"] = state.clone();
+    }
+    if let Some(at) = ledger.get("activatedAt") {
+        summary["lastActivatedAt"] = at.clone();
+    }
+    if let Some(at) = ledger.get("activatedWindowResetsAt") {
+        summary["activatedWindowResetsAt"] = at.clone();
+    }
+    Some(summary)
+}
+
+/// One 5-hour allowance window reading.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Window {
+    pub used_percent: f64,
+    pub remaining_percent: f64,
+    pub resets_at: Option<i64>,
+}
+
+impl Window {
+    pub fn exhausted(self) -> bool {
+        self.remaining_percent <= 0.0
+    }
+}
+
+/// Read the raw `/wham/usage` payload, replaying once after an explicit 401
+/// exactly like `query` does.
+pub fn read_raw(credentials: &mut Value) -> Result<Value> {
+    auth::read_json(credentials, client::USAGE_URL, |login| {
+        Ok(headers(login.token, login.account))
+    })
+}
+
+fn window_seconds(raw: &Value) -> Option<f64> {
+    number(raw.get("limit_window_seconds"))
+        .or_else(|| number(raw.get("window_minutes")).map(|minutes| minutes * 60.0))
+}
+
+fn window_row(raw: &Value) -> Option<Window> {
+    let used = number(raw.get("used_percent")).filter(|used| *used >= 0.0)?;
+    Some(Window {
+        used_percent: used,
+        remaining_percent: (100.0 - used).clamp(0.0, 100.0),
+        resets_at: reset(raw),
+    })
+}
+
+/// Locate the 5-hour (18000s) window in a raw `/wham/usage` payload.
+/// Returns `None` when the account has no 5-hour window (weekly-only or
+/// enterprise plans), so callers can skip instead of guessing.
+pub fn five_hour(report: &Value) -> Option<Window> {
+    let mut rows: Vec<&Value> = Vec::new();
+    if let Some(rate) = report.get("rate_limit") {
+        for field in ["primary_window", "secondary_window"] {
+            if let Some(window) = rate.get(field) {
+                rows.push(window);
+            }
+        }
+    }
+    for rate in report
+        .get("additional_rate_limits")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let data = rate.get("rate_limit").unwrap_or(rate);
+        for field in ["primary_window", "secondary_window"] {
+            if let Some(window) = data.get(field) {
+                rows.push(window);
+            }
+        }
+    }
+    rows.into_iter().find_map(|raw| {
+        let seconds = window_seconds(raw)?;
+        ((seconds - 18_000.0).abs() < 0.5)
+            .then(|| window_row(raw))
+            .flatten()
+    })
 }
 
 /// Host `admin.action` → `quota.sources` wallet breakdown from a usage report.

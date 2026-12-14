@@ -72,12 +72,37 @@ pub fn schema() -> Value {
                     { "value": "xhigh", "label": "xhigh" },
                     { "value": "max", "label": "max" }
                 ]
+            },
+            {
+                "key": "autoActivateModel",
+                "label": "5 小时激活所用模型",
+                "type": "string",
+                "default": "",
+                "trim": true,
+                "max_length": 64,
+                "description": "定时任务发最小请求以激活下一个 5 小时窗口时使用的对话模型；留空则用内置默认模型。每激活一个 5 小时窗口消耗一次极小的请求额度。"
+            },
+            {
+                "key": "autoActivateMaxOutput",
+                "type": "number",
+                "label": "激活请求输出上限",
+                "minimum": 1, "maximum": 256, "default": DEFAULT_ACTIVATE_TOKENS,
+                "description": "激活请求的输出上限，越小越省额度，默认 16。"
+            },
+            {
+                "key": "autoActivateIntervalMinutes",
+                "type": "number",
+                "label": "检查间隔（分钟）",
+                "minimum": 5, "maximum": 120, "default": 10,
+                "description": "定时任务轮询间隔。任务只在当前 5 小时窗口到期后才重新判断，间隔本身不额外消耗额度。"
             }
         ]
     })
 }
 
 const MAX_CONTINUES: u8 = 5;
+const DEFAULT_ACTIVATE_TOKENS: i64 = 16;
+const DEFAULT_ACTIVATE_INTERVAL_MINUTES: i64 = 10;
 
 pub fn max_stream_continues() -> u8 {
     let Ok(value) = sdk::settings::get("maxStreamContinues") else {
@@ -91,6 +116,41 @@ pub fn max_stream_continues() -> u8 {
         .or_else(|| value.as_str()?.trim().parse().ok())
         .filter(|n| n.fract() == 0.0 && (0.0..=f64::from(MAX_CONTINUES)).contains(n))
         .unwrap_or(0.0) as u8
+}
+
+/// Model used for the 5-hour activation request; empty falls back to the
+/// built-in default model.
+pub fn auto_activate_model() -> Option<String> {
+    let value = sdk::settings::get("autoActivateModel").unwrap_or(Value::Null);
+    let trimmed = value.as_str().map(str::trim).unwrap_or("");
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+pub fn auto_activate_max_tokens() -> i64 {
+    let value = sdk::settings::get("autoActivateMaxOutput").unwrap_or(Value::Null);
+    let value = value
+        .as_i64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
+        .unwrap_or(DEFAULT_ACTIVATE_TOKENS);
+    value.clamp(1, 256)
+}
+
+pub fn auto_activate_interval_minutes() -> i64 {
+    let value = sdk::settings::get("autoActivateIntervalMinutes").unwrap_or(Value::Null);
+    let value = value
+        .as_i64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
+        .unwrap_or(DEFAULT_ACTIVATE_INTERVAL_MINUTES);
+    value.clamp(5, 120)
 }
 
 pub fn transport() -> Result<String> {

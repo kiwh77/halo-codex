@@ -119,6 +119,28 @@ fn ensure_images(mut catalog: Value) -> Value {
     catalog
 }
 
+/// First chat model id from the current catalog, falling back to the built-in
+/// default. Used by the 5-hour activation task when no model is configured.
+pub fn default_chat_model() -> String {
+    let document = sdk::account()
+        .ok()
+        .and_then(|account| cached_for(&account["secret"]))
+        .or_else(|| {
+            sdk::catalog::cached()
+                .ok()
+                .filter(|value| value["models"].is_array())
+        })
+        .unwrap_or_else(|| catalog(fallback(), false, 0));
+    document["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| row["kind"].as_str() != Some("image"))
+        .and_then(|row| row["id"].as_str())
+        .unwrap_or("gpt-6-luna")
+        .to_string()
+}
+
 pub fn list(params: &Value) -> Result<Value> {
     if params["account"].as_str().unwrap_or("").is_empty() {
         if let Ok(cached) = sdk::catalog::cached() {

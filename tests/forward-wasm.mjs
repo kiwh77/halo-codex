@@ -16,10 +16,11 @@ const sse = (...events) => ({body: events.map(e => "data: " + JSON.stringify(e) 
 
 // A fresh host per scenario. Only scripted transports exist, never live network.
 function run({method = "conversation", params = {body}, http = [], ws = [], secret = {},
-              credentialChange, cancel, maxStreamContinues, delay = 0, transport = "websocket"} = {}) {
+              credentialChange, cancel, maxStreamContinues, delay = 0, transport = "websocket",
+              settings = {}, ledger = null} = {}) {
   let account = {accessToken: "old", accountId: "acct", identity: "acct:acct",
     refreshToken: "refresh", expiresAt: now + 3600000, ...secret}
-  let reply, instance, tick = now, frames, diag
+  let reply, instance, tick = now, frames, diag, ledgerValue = ledger, ledgerRev = 0
   const sent = [], calls = [], chunks = [], requests = [], buffers = new Map()
   const memory = () => Buffer.from(instance.exports.memory.buffer)
   function call(ptr, len) {
@@ -41,9 +42,19 @@ function run({method = "conversation", params = {body}, http = [], ws = [], secr
       case "settings.get":
         if (p.key === "transport") result = transport
         if (p.key === "maxStreamContinues") result = maxStreamContinues ?? null
+        if (p.key in settings) result = settings[p.key]
         break
-      case "state.get": result = {revision: 0, schema: 1, compatible: true, value: null}; break
-      case "state.compare_exchange": result = {updated: true}; break
+      case "state.get":
+        if (p.scope === "account" && p.key === "codex5h-activation")
+          result = {revision: ledgerRev, schema: 1, compatible: true, value: ledgerValue}
+        else result = {revision: 0, schema: 1, compatible: true, value: null}
+        break
+      case "state.compare_exchange":
+        if (p.scope === "account" && p.key === "codex5h-activation") {
+          if (p.revision === ledgerRev) { ledgerValue = p.value; ledgerRev++; result = {updated: true} }
+          else result = {updated: false}
+        } else result = {updated: true}
+        break
       case "session.put": diag = p.value.at(-1); break
       case "session.get": case "catalog.get": case "stream.head": case "lock.release": break
       case "ws.send": sent.push(JSON.parse(p.data)); break
@@ -67,6 +78,9 @@ function run({method = "conversation", params = {body}, http = [], ws = [], secr
         result = frames.length ? {type: "text", data: JSON.stringify(frames.shift())} : {type: "close"}
         break
       case "http.open": {
+        if (typeof p.body === "string" && p.body.length) {
+          try { p.decodedBody = JSON.parse(Buffer.from(p.body, "base64").toString()) } catch {}
+        }
         requests.push(p)
         const config = http.shift()
         assert.ok(config, "unexpected HTTP request " + p.url)
@@ -458,4 +472,92 @@ test("partial output never advises the host to replay the whole answer", () => {
   const early = run({ws: [[]], maxStreamContinues: 0})
   assert.equal(early.output.error.code, "codex_ws_closed")
   assert.equal(early.diag.outcome, "rejected")
+})
+// ── 5 小时窗口自动激活 ──────────────────────────────────────────────
+const usageReport = (overlap) => ({status: 200, body: {
+  plan_type: "plus",
+  rate_limit: {allowed: true,
+    primary_window: {used_percent: overlap.used, limit_window_seconds: 18000, reset_at: overlap.reset},
+    secondary_window: {used_percent: 10, limit_window_seconds: 604800, reset_at: overlap.reset + 400000}},
+  credits: {has_credits: false, balance: 0}
+}})
+const usageNo5h = () => ({status: 200, body: {
+  plan_type: "plus",
+  rate_limit: {allowed: true, secondary_window: {used_percent: 10, limit_window_seconds: 604800}}
+}})
+const activationSettings = {autoActivateMaxOutput: 16, autoActivateIntervalMinutes: 10}
+const taskRun = (ledger = null, extra = {}) => run({method: "tasks.run",
+  params: {task: "codex-5h-activate", account: "acct", scheduled_at: now, manual: true},
+  ledger, settings: activationSettings, ...extra})
+
+test("tasks.list declares the 5h activation task disabled by default", () => {
+  const r = run({method: "tasks.list", params: {account: "acct"}})
+  const task = r.output.result.find(t => t.id === "codex-5h-activate")
+  assert.ok(task)
+  assert.equal(task.enabled, false)
+  assert.equal(task.interval_ms, 600000)
+  const c = run({method: "tasks.categories", params: {account: "acct"}})
+  assert.equal(c.output.result["codex-5h-activate"], "maintenance")
+})
+
+test("tasks.run skips accounts without a 5h window without spending", () => {
+  const r = taskRun(null, {http: [usageNo5h()]})
+  assert.equal(r.output.result.success, true)
+  assert.match(r.output.result.message, /没有 5 小时窗口/)
+  assert.equal(r.requests.filter(p => String(p.url).includes("/codex/responses")).length, 0)
+})
+
+test("tasks.run waits when the 5h window is exhausted", () => {
+  const reset = now + 3600000
+  const r = taskRun(null, {http: [usageReport({used: 100, reset})]})
+  assert.equal(r.output.result.success, true)
+  assert.match(r.output.result.message, /已用尽/)
+  assert.equal(r.requests.filter(p => String(p.url).includes("/codex/responses")).length, 0)
+})
+
+test("tasks.run activates an available window and records expiry", () => {
+  const reset = now + 1000
+  const r = taskRun(null, {
+    http: [usageReport({used: 5, reset}), sse({type: "response.completed", response: {}})],
+  })
+  assert.equal(r.output.result.success, true)
+  assert.match(r.output.result.message, /已激活/)
+  const posts = r.requests.filter(p => String(p.url).includes("/codex/responses"))
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0].decodedBody.max_output_tokens, 16)
+})
+
+test("tasks.run does not re-activate the same window while active", () => {
+  const ledger = {state: "activated", activeUntil: now + 1800000, activatedAt: now - 1000}
+  const r = taskRun(ledger)
+  assert.equal(r.output.result.success, true)
+  assert.match(r.output.result.message, /激活中/)
+  assert.equal(r.requests.length, 0)
+})
+
+test("tasks.run retries after expiry and activates again", () => {
+  const ledger = {state: "activated", activeUntil: now - 1, activatedAt: now - 1800001}
+  const r = taskRun(ledger, {
+    http: [usageReport({used: 1, reset: now + 500}), sse({type: "response.completed", response: {}})],
+  })
+  assert.match(r.output.result.message, /已激活/)
+  assert.equal(r.requests.filter(p => String(p.url).includes("/codex/responses")).length, 1)
+})
+
+test("tasks.run reports unconfirmed activation without failing the task", () => {
+  const r = taskRun(null, {
+    http: [usageReport({used: 5, reset: now + 1000}),
+      sse({type: "error", error: {message: "boom"}})],
+  })
+  assert.equal(r.output.result.success, true)
+  assert.match(r.output.result.message, /未成功|重试/)
+})
+test("usage.query exposes a read-only activation summary", () => {
+  const usage = {plan_type: "plus", rate_limit: {allowed: true,
+    primary_window: {used_percent: 40, limit_window_seconds: 18000, reset_at: now + 100000}}}
+  const r = run({method: "usage.query", http: [{body: usage}, {body: {}}],
+    ledger: {state: "activated", activeUntil: now + 5000, activatedAt: now - 1000}})
+  assert.equal(r.output.error, undefined)
+  assert.equal(r.output.result.activation.state, "activated")
+  assert.equal(r.output.result.activation.remainingPercent, 60)
 })
