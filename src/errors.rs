@@ -92,6 +92,21 @@ pub fn classify(status: u16, body: &Value) -> Value {
     let raw = message(body);
     let lower = raw.to_ascii_lowercase();
     let code = code_text(body);
+    // RawClassification.upstream_code is Option<i64>. Symbolic names only
+    // participate in the local classification rules.
+    let upstream_code = [
+        "/upstream_code",
+        "/upstreamCode",
+        "/code",
+        "/error/code",
+        "/response/error/code",
+    ]
+    .iter()
+    .filter_map(|path| body.pointer(path))
+    .find_map(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str()?.trim().parse::<i64>().ok())
+    });
     let failed = if (400..600).contains(&status) {
         status
     } else {
@@ -117,7 +132,7 @@ pub fn classify(status: u16, body: &Value) -> Value {
             "kind": "token_expired",
             "status": 401,
             "message": format!("Codex 登录已失效：{raw}"),
-            "upstream_code": code,
+            "upstream_code": upstream_code,
         });
     }
 
@@ -163,7 +178,7 @@ pub fn classify(status: u16, body: &Value) -> Value {
             "kind": "quota_limited",
             "status": 429,
             "message": format!("Codex 上游限制：{raw}"),
-            "upstream_code": code,
+            "upstream_code": upstream_code,
             "reset_at": reset_at(body).or_else(|| transient.then(|| sdk::now().saturating_add(60_000))),
         });
     }
@@ -185,7 +200,7 @@ pub fn classify(status: u16, body: &Value) -> Value {
             "kind": "content_blocked",
             "status": failed,
             "message": format!("Codex 内容策略拒绝：{raw}；请调整内容后重试"),
-            "upstream_code": code,
+            "upstream_code": upstream_code,
         });
     }
 
@@ -193,7 +208,7 @@ pub fn classify(status: u16, body: &Value) -> Value {
         "kind": "fatal",
         "status": failed,
         "message": format!("Codex 上游请求失败：{raw}"),
-        "upstream_code": code,
+        "upstream_code": upstream_code,
         "reset_at": reset_at(body),
     })
 }
@@ -202,12 +217,15 @@ pub fn policy(status: u16, body: &Value) -> Value {
     let class = classify(status, body);
     let kind = class["kind"].as_str().unwrap_or("fatal");
     json!({
-        "stop": matches!(kind, "token_expired" | "content_blocked"),
+        "stop": code_text(body) == codes::PARTIAL_STREAM || matches!(kind, "token_expired" | "content_blocked"),
         "kind": kind,
     })
 }
 
 pub fn retry(params: &Value) -> Value {
+    if code_text(&params["body"]) == codes::PARTIAL_STREAM {
+        return json!({"action":"stop","reason":"已输出部分正文，停止整条请求重试"});
+    }
     let attempt = params["attempt"].as_u64().unwrap_or(0);
     let budget = params["budget"].as_u64().unwrap_or(0);
     if budget > 0 && attempt >= budget {

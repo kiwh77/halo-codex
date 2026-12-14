@@ -11,7 +11,7 @@
 use super::{
     auth,
     client::{self, Surface},
-    codes, config, diagnostics, errors, request,
+    codes, config, diagnostics, errors, recovery, request,
     stream::{self, Finish, Limits, Sink, Translator},
 };
 use agent2api_wasm_sdk::{
@@ -75,6 +75,14 @@ fn decode(data: &str) -> Result<Value> {
         .map_err(|_| Error::http(502, "Halo Codex 返回无效事件").with_code(codes::INVALID_EVENT))
 }
 
+#[derive(Default)]
+enum Signal {
+    #[default]
+    None,
+    Rejected,
+    Cut,
+}
+
 pub fn forward(body: Value, params: &Value, secret: &Value) -> Result<()> {
     let limits = Limits::DEFAULT;
     let started_at = sdk::now();
@@ -98,28 +106,79 @@ pub fn forward(body: Value, params: &Value, secret: &Value) -> Result<()> {
         Translator::new(&model, format!("chatcmpl-{request_id}"), HostSink, &limits);
     let result = (|| {
         check_request_size(&body, &limits)?;
-        let outbound = request::request(&body, &session, websocket)?;
+        let mut outbound = request::request(&body, &session, websocket)?;
         diag.request_bytes = outbound.to_string().len();
-        let mut attempt = |credentials: &Value,
-                           translator: &mut Translator<'_, HostSink>,
-                           rejected: &mut bool| {
-            let headers = chat_headers(credentials, &request_id, websocket)?;
-            diag.attempts += 1;
-            if websocket {
-                forward_ws(&outbound, headers, translator, &limits, rejected)
-            } else {
-                forward_http(&outbound, headers, translator, &limits, rejected)
+        let cap = config::max_stream_continues();
+        if cap > 0 {
+            translator.recovery = recovery::Recovery::for_request(&body, &outbound);
+        }
+        drop(body);
+        let mut refreshed = None;
+        let mut recovering = false;
+        loop {
+            let headers =
+                chat_headers(refreshed.as_ref().unwrap_or(secret), &request_id, websocket)?;
+            if recovering {
+                if translator.started {
+                    translator.recovery.continues += 1;
+                } else {
+                    diag.restarts += 1;
+                }
             }
-        };
-        // Only connection establishment can request a replay. Once a
-        // WebSocket payload is sent or an SSE stream opens, never replay.
-        let mut rejected = false;
-        let first = attempt(secret, &mut translator, &mut rejected);
-        if rejected {
-            let fresh = auth::after_rejection(secret)?;
-            attempt(&fresh, &mut translator, &mut rejected)
-        } else {
-            first
+            let mut signal = Signal::None;
+            diag.attempts += 1;
+            let result = if websocket {
+                forward_ws(&outbound, headers, &mut translator, &limits, &mut signal)
+            } else {
+                forward_http(&outbound, headers, &mut translator, &limits, &mut signal)
+            };
+            match signal {
+                Signal::Rejected if diag.attempts == 1 => {
+                    refreshed = Some(auth::after_rejection(secret)?);
+                    continue;
+                }
+                Signal::Cut => translator.flush_resume(sdk::now())?,
+                _ => return result,
+            }
+            let attempt = diag.attempts - 1;
+            let wait = 250u64 << attempt.min(3);
+            if attempt >= cap {
+                diag.recovery_stop = "limit";
+                return result;
+            }
+            if sdk::now()
+                .saturating_sub(started_at)
+                .saturating_add(wait as i64)
+                >= recovery::BUDGET_MS
+            {
+                diag.recovery_stop = "budget";
+                return result;
+            }
+            if !translator
+                .recovery
+                .prepare(&mut outbound, translator.started)
+            {
+                diag.recovery_stop = if translator.recovery.stalled >= 2 {
+                    "stalled"
+                } else {
+                    "ineligible"
+                };
+                return result;
+            }
+            let limit = limits
+                .max_request_bytes
+                .min(diag.request_bytes + recovery::MAX_GROWTH);
+            if http::json_exceeds(&outbound, limit)? {
+                diag.recovery_stop = "size";
+                return Err(recovery::Recovery::partial("Codex 续写请求超过大小上限"));
+            }
+            recovering = true;
+            sdk::sleep(wait)?;
+            diag.recovery_waits_ms += wait;
+            if sdk::now().saturating_sub(started_at) >= recovery::BUDGET_MS {
+                diag.recovery_stop = "budget";
+                return result;
+            }
         }
     })();
 
@@ -128,6 +187,9 @@ pub fn forward(body: Value, params: &Value, secret: &Value) -> Result<()> {
     diag.first_output_ms = translator
         .first_output_at
         .map(|at| at.saturating_sub(started_at));
+    diag.continues = translator.recovery.continues;
+    diag.stalled_continues = translator.recovery.stalled;
+    diag.resume_dropped_bytes = translator.recovery.dropped();
     diag.events = translator.events;
     diag.output_bytes = translator.output_bytes;
     diag.tool_calls = translator.tool_calls();
@@ -153,9 +215,30 @@ pub fn forward(body: Value, params: &Value, secret: &Value) -> Result<()> {
             diag.category = codes::category(&diag.end_reason).into();
             diag.status = error.status;
             diagnostics::record(&diag);
+            // Preserve the original cause in diagnostics. Once the client
+            // has a prefix, a transport failure must not restart the turn.
+            if translator.started
+                && error.status != Some(499)
+                && (matches!(
+                    error.code.as_deref(),
+                    Some(codes::WS_CLOSED | codes::HTTP_CLOSED)
+                ) || recovery::resumable(&error))
+            {
+                return Err(recovery::Recovery::partial(&format!(
+                    "Codex 已输出部分正文后断流（续写 {} 次）：{}",
+                    diag.continues, error.message
+                )));
+            }
             Err(error)
         }
     }
+}
+
+fn read_error(signal: &mut Signal, error: Error) -> Error {
+    if recovery::resumable(&error) {
+        *signal = Signal::Cut;
+    }
+    error
 }
 
 fn forward_ws(
@@ -163,11 +246,11 @@ fn forward_ws(
     headers: Value,
     translator: &mut Translator<'_, HostSink>,
     limits: &Limits,
-    rejected: &mut bool,
+    signal: &mut Signal,
 ) -> Result<Finish> {
     let socket = WebSocket::open(client::RESPONSES_WS_URL, headers, &[]).map_err(|e| {
         if e.status == Some(401) {
-            *rejected = true;
+            *signal = Signal::Rejected;
             client::login_required()
         } else {
             e
@@ -175,8 +258,16 @@ fn forward_ws(
     })?;
     socket.send_text(&outbound.to_string())?;
     stream::drive(translator, limits, sdk::now, || {
-        let frame = socket.read()?;
+        let frame = socket.read().map_err(|e| read_error(signal, e))?;
         if frame["type"] != "text" {
+            if frame["type"] == "close"
+                && matches!(
+                    frame["code"].as_u64(),
+                    None | Some(1001 | 1006 | 1011 | 1012)
+                )
+            {
+                *signal = Signal::Cut;
+            }
             return Err(Error::http(502, "Halo Codex 在完成前关闭").with_code(codes::WS_CLOSED));
         }
         decode(frame["data"].as_str().unwrap_or_default())
@@ -209,7 +300,7 @@ fn forward_http(
     mut headers: Value,
     translator: &mut Translator<'_, HostSink>,
     limits: &Limits,
-    rejected: &mut bool,
+    signal: &mut Signal,
 ) -> Result<Finish> {
     headers["Content-Type"] = json!("application/json");
     headers["Accept"] = json!("text/event-stream");
@@ -217,7 +308,7 @@ fn forward_http(
     let mut response = http::open("POST", client::RESPONSES_URL, headers, Some(outbound))?;
     let status = response.status;
     if status == 401 {
-        *rejected = true;
+        *signal = Signal::Rejected;
         return Err(client::login_required());
     }
     let content_type = response.headers["content-type"]
@@ -241,9 +332,12 @@ fn forward_http(
             }
             return decode(&data);
         }
-        match response.read()? {
+        match response.read().map_err(|e| read_error(signal, e))? {
             Some(bytes) => pending.extend(decoder.push(&bytes)?),
-            None => return Err(http_closed()),
+            None => {
+                *signal = Signal::Cut;
+                return Err(http_closed());
+            }
         }
     })
 }

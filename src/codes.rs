@@ -14,6 +14,7 @@ pub const UPSTREAM_EVENT_ERROR: &str = "codex_ws_error";
 // Stream protocol
 pub const INVALID_EVENT: &str = "codex_invalid_event";
 pub const TOOL_SEQUENCE: &str = "codex_tool_sequence";
+pub const PARTIAL_STREAM: &str = "codex_partial_stream";
 pub const INCOMPLETE: &str = "codex_incomplete";
 pub const STREAM_DEADLINE: &str = "codex_stream_deadline";
 // Images
@@ -29,7 +30,7 @@ pub const CATEGORIES: [&str; 6] = [
     "image",
 ];
 
-pub const ALL: [&str; 13] = [
+pub const ALL: [&str; 14] = [
     LOGIN_REQUIRED,
     STATELESS_HISTORY_REQUIRED,
     RESOURCE_LIMIT,
@@ -40,6 +41,7 @@ pub const ALL: [&str; 13] = [
     INVALID_EVENT,
     TOOL_SEQUENCE,
     INCOMPLETE,
+    PARTIAL_STREAM,
     STREAM_DEADLINE,
     IMAGE_ERROR,
     IMAGE_UNCERTAIN,
@@ -51,7 +53,7 @@ pub fn category(code: &str) -> &'static str {
         LOGIN_REQUIRED => "auth",
         STATELESS_HISTORY_REQUIRED => "request",
         RESOURCE_LIMIT | STREAM_DEADLINE => "resource",
-        HTTP_ERROR | HTTP_CLOSED | WS_CLOSED | UPSTREAM_EVENT_ERROR => "transport",
+        HTTP_ERROR | HTTP_CLOSED | WS_CLOSED | UPSTREAM_EVENT_ERROR | PARTIAL_STREAM => "transport",
         INVALID_EVENT | TOOL_SEQUENCE | INCOMPLETE => "protocol",
         IMAGE_ERROR | IMAGE_UNCERTAIN => "image",
         _ => "upstream",

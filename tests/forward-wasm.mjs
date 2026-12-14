@@ -16,17 +16,18 @@ const sse = (...events) => ({body: events.map(e => "data: " + JSON.stringify(e) 
 
 // A fresh host per scenario. Only scripted transports exist, never live network.
 function run({method = "conversation", params = {body}, http = [], ws = [], secret = {},
-              credentialChange, cancel, delay = 0, transport = "websocket"} = {}) {
+              credentialChange, cancel, maxStreamContinues, delay = 0, transport = "websocket"} = {}) {
   let account = {accessToken: "old", accountId: "acct", identity: "acct:acct",
     refreshToken: "refresh", expiresAt: now + 3600000, ...secret}
   let reply, instance, tick = now, frames, diag
-  const calls = [], chunks = [], requests = [], buffers = new Map()
+  const sent = [], calls = [], chunks = [], requests = [], buffers = new Map()
   const memory = () => Buffer.from(instance.exports.memory.buffer)
   function call(ptr, len) {
     const {method, params: p} = JSON.parse(memory().subarray(ptr, ptr + len))
     calls.push(method)
     let result = null, error
     switch (method) {
+      case "clock.sleep": tick += p.milliseconds; break
       case "clock.now": result = tick; break
       case "random.bytes": result = Buffer.alloc(p.length, 1).toString("base64"); break
       case "account.get": result = {secret: account}; break
@@ -37,12 +38,16 @@ function run({method = "conversation", params = {body}, http = [], ws = [], secr
         assert.deepEqual(p.expect, account)
         account = p.secret
         result = {updated: true}; break
-      case "settings.get": if (p.key === "transport") result = transport; break
+      case "settings.get":
+        if (p.key === "transport") result = transport
+        if (p.key === "maxStreamContinues") result = maxStreamContinues ?? null
+        break
       case "state.get": result = {revision: 0, schema: 1, compatible: true, value: null}; break
       case "state.compare_exchange": result = {updated: true}; break
       case "session.put": diag = p.value.at(-1); break
-      case "session.get": case "catalog.get": case "stream.head": case "lock.release":
-      case "ws.send": case "ws.close": case "http.close": break
+      case "session.get": case "catalog.get": case "stream.head": case "lock.release": break
+      case "ws.send": sent.push(JSON.parse(p.data)); break
+      case "ws.close": case "http.close": break
       case "stream.chunk": {
         const chunk = Buffer.from(p.data, "base64").toString()
         if (cancel && chunk.includes(cancel)) error = {status: 499, message: "cancel"}
@@ -58,6 +63,7 @@ function run({method = "conversation", params = {body}, http = [], ws = [], secr
         break
       case "ws.read":
         tick += delay
+        if (frames[0]?.readError) { error = frames.shift().readError; break }
         result = frames.length ? {type: "text", data: JSON.stringify(frames.shift())} : {type: "close"}
         break
       case "http.open": {
@@ -66,13 +72,17 @@ function run({method = "conversation", params = {body}, http = [], ws = [], secr
         assert.ok(config, "unexpected HTTP request " + p.url)
         const id = String(requests.length)
         const bytes = typeof config.body === "string" ? config.body : JSON.stringify(config.body ?? {})
-        buffers.set(id, [Buffer.from(bytes).toString("base64")])
+        buffers.set(id, {data: Buffer.from(bytes).toString("base64"), error: config.readError})
         result = {id, status: config.status ?? 200, headers: {}}
         break
       }
       case "http.read": {
-        const data = buffers.get(p.id).shift()
-        result = data ? {data} : {done: true}; break
+        const source = buffers.get(p.id)
+        if (source.data) {
+          result = {data: source.data}
+          source.data = null
+        } else if (source.error) error = source.error
+        else result = {done: true}; break
       }
       default: throw Error("unexpected host method " + method)
     }
@@ -92,7 +102,7 @@ function run({method = "conversation", params = {body}, http = [], ws = [], secr
   const done = chunks.filter(c => c.trim() === "data: [DONE]").length
   if (output.error) assert.equal(done, 0)
   else if (method === "conversation") assert.equal(done, 1)
-  return {output, calls, chunks, requests, diag, account}
+  return {output, calls, chunks, requests, diag, account, sent}
 }
 
 for (const method of ["token.ensure", "conversation", "models.refresh", "usage.query"]) {
@@ -129,9 +139,10 @@ for (const transport of ["websocket", "http-sse"]) {
     assert.equal(r.calls.filter(c => c === "stream.head").length, 1)
   })
   test(transport + " truncation is partial", () => {
-    const r = run({transport, ws: [[text]], http: [sse(text)]})
+    const r = run({transport, maxStreamContinues: 0, ws: [[text]], http: [sse(text)]})
     assert.equal(r.diag.outcome, "partial")
-    assert.equal(r.diag.end_reason, r.output.error.code)
+    assert.equal(r.output.error.code, "codex_partial_stream")
+    assert.equal(r.diag.end_reason, transport === "websocket" ? "codex_ws_closed" : "codex_http_closed")
     assert.equal(r.requests.length, 1)
   })
 }
@@ -210,6 +221,241 @@ test("usage reads after renewal compare against the refreshed account", () => {
 })
 test("HTTP DONE without a Responses terminal event cannot complete a stream", () => {
   const r = run({transport: "http-sse", http: [{body: sse(text).body + "data: [DONE]\n\n"}]})
-  assert.equal(r.output.error.code, "codex_http_closed")
+  assert.equal(r.output.error.code, "codex_partial_stream")
+  assert.equal(r.diag.end_reason, "codex_http_closed")
   assert.equal(r.diag.outcome, "partial")
+})
+
+const delta = value => ({...text, delta: value})
+const suffix = "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸🌍xyz"
+const partial = delta("intro " + suffix)
+const resume = [delta("一二三"), delta(suffix.slice(3) + " next"), end]
+const enabled = {maxStreamContinues: 1}
+function content(r) {
+  return r.chunks.filter(c => c.startsWith("data:") && !c.includes("[DONE]"))
+    .map(c => JSON.parse(c.slice(5)).choices[0].delta.content ?? "").join("")
+}
+for (const transport of ["websocket", "http-sse"]) {
+  test(transport + " verifies a split Unicode suffix and emits only new text", () => {
+    const r = run({...enabled, transport, ws: [[partial], [...resume]], http: [sse(partial), sse(...resume)]})
+    assert.equal(r.output.error, undefined)
+    assert.equal(content(r), partial.delta + " next")
+    assert.equal(r.diag.attempts, 2)
+    assert.equal(r.diag.continuation, true)
+    assert.equal(r.diag.usage_missing, true)
+    assert.equal(r.diag.output_bytes, Buffer.byteLength(content(r)))
+    assert.equal(r.calls.filter(c => c === "stream.head").length, 1)
+    assert.equal(r.chunks.filter(c => c.includes('"role":"assistant"')).length, 1)
+    assert.ok(!JSON.stringify(r.diag).includes(suffix))
+    if (transport === "websocket") {
+      assert.deepEqual(r.sent[1].input.slice(0,-2), r.sent[0].input)
+      assert.equal(r.sent[1].input.at(-2).content[0].text, partial.delta)
+      assert.equal(r.sent[1].store, false)
+    }
+  })
+}
+test("zero or invalid settings disable continuation", () => {
+  for (const maxStreamContinues of [0, "0", false, "true", 6, -1]) {
+    const r = run({maxStreamContinues, ws: [[partial]]})
+    assert.equal(r.diag.continuation, false)
+    assert.equal(r.diag.outcome, "partial")
+  }
+})
+test("no continuation for tools, structured output or explicit budgets", () => {
+  for (const extra of [{tools: [{type: "function", function: {name: "test"}}]},
+    {response_format: {type: "json_object"}}, {max_tokens: 256}, {stop: "end"}]) {
+    const r = run({...enabled, params: {body: {...body, ...extra}}, ws: [[partial]]})
+    assert.equal(r.diag.outcome, "partial")
+    assert.equal(r.requests.length, 1)
+  }
+})
+test("over-cap, reasoning, refusal and completed text cannot continue", () => {
+  for (const events of [[delta("x".repeat(262145))],
+    [{type: "response.reasoning_summary_text.delta", delta: "r"}, partial],
+    [{...partial, type: "response.refusal.delta"}], [partial, {type: "response.output_text.done"}]]) {
+    const r = run({...enabled, ws: [events]})
+    assert.equal(r.requests.length, 1)
+    assert.equal(r.diag.outcome, "partial")
+  }
+})
+test("empty response, echo without new output and tool insertion fail closed", () => {
+  for (const events of [[end], [delta(suffix), end],
+    [{type: "response.output_item.added", item: {type: "function_call"}}]]) {
+    const r = run({...enabled, ws: [[partial], events]})
+    assert.equal(r.output.error.code, "codex_partial_stream")
+    assert.equal(content(r), partial.delta)
+    assert.equal(r.diag.outcome, "partial")
+  }
+})
+test("continuation shares deadline and connection budget with auth retry", () => {
+  for (const second of [[], rejected]) {
+    const r = run({...enabled, ws: [[partial], second]})
+    assert.equal(r.requests.length, 2)
+    assert.equal(r.diag.outcome, "partial")
+  }
+  const auth = run({...enabled, ws: [rejected, [partial]], http: [renewed]})
+  assert.equal(auth.diag.continuation, false)
+  const late = run({...enabled, delay: 1300000, ws: [[partial], [...resume]]})
+  assert.equal(late.diag.recovery_stop, "budget")
+  assert.equal(late.requests.length, 1)
+})
+test("cancellation and upstream error codes are never transport cuts", () => {
+  const cancelled = run({...enabled, ws: [[partial]], cancel: "intro"})
+  assert.equal(cancelled.output.error.status, 499)
+  const failed = run({...enabled, ws: [[partial, {type:"error", error:{code:"codex_ws_closed"}}]]})
+  assert.equal(failed.requests.length, 1)
+  const done = run({...enabled, transport: "http-sse", http: [{body: sse(partial).body + "data: [DONE]\n\n"}]})
+  assert.equal(done.diag.continuation, false)
+})
+test("ordinary message lifecycle permits a continuation, partial usage stays marked", () => {
+  const start = [
+    {type: "response.created"}, {type: "response.in_progress"},
+    {type: "response.output_item.added", item: {type: "message", role: "assistant"}},
+    {type: "response.content_part.added", part: {type: "output_text"}},
+  ]
+  const finish = [
+    {type: "response.output_text.done"},
+    {type: "response.content_part.done", part: {type: "output_text"}},
+    {type: "response.output_item.done", item: {type: "message"}},
+    {type: "response.completed", response: {usage: {input_tokens: 30, output_tokens: 20, total_tokens: 50}}},
+  ]
+  const r = run({...enabled, ws: [[...start, partial], [...start, delta(suffix), delta("!"), ...finish]]})
+  assert.equal(content(r), partial.delta + "!")
+  assert.equal(r.diag.outcome, "finished")
+  assert.equal(r.diag.usage_missing, true)
+  assert.equal(r.diag.attempts, 2)
+})
+test("recovery preserves the overall output budget", () => {
+  const big = delta("x".repeat(512 * 1024))
+  const r = run({...enabled, ws: [[partial], [delta(suffix), ...Array(16).fill(big), end]]})
+  assert.equal(r.output.error.code, "plugin_resource_limit")
+  assert.equal(r.diag.outcome, "partial")
+})
+test("content filter and normal length termination never trigger recovery", () => {
+  for (const reason of ["content_filter", "max_output_tokens"]) {
+    const r = run({...enabled, ws: [[partial, {type: "response.incomplete", response: {incomplete_details: {reason}}}]]})
+    assert.equal(r.requests.length, 1)
+    assert.equal(r.diag.continuation, false)
+    assert.equal(r.diag.end_reason, reason === "content_filter" ? reason : "length")
+  }
+})
+test("default five continuations use bounded backoff and incremental context", () => {
+  const r = run({ws: Array.from({length: 6}, (_, i) => [delta("part-" + i)])})
+  assert.equal(r.diag.continues, 5)
+  assert.equal(r.diag.attempts, 6)
+  assert.equal(r.diag.recovery_waits_ms, 5750)
+  assert.equal(r.diag.recovery_stop, "limit")
+  assert.equal(content(r), "part-0part-1part-2part-3part-4part-5")
+  for (let i = 1; i < 6; ++i) {
+    assert.equal(r.sent[i].input.length, r.sent[0].input.length + i * 2)
+    assert.equal(r.sent[i].input.at(-2).content[0].text, "part-" + (i - 1))
+  }
+})
+test("restarts before output share the cap and never add a continuation prompt", () => {
+  const r = run({maxStreamContinues: "2", ws: [[], [text], [delta(" world"), end]]})
+  assert.deepEqual(r.sent[0], r.sent[1])
+  assert.equal(r.diag.restarts, 1)
+  assert.equal(r.diag.continues, 1)
+  assert.equal(content(r), "hello world")
+})
+test("a continued response can start with new content or a short common word", () => {
+  for (const value of [" new text", "一二", "xyz abc", "🌍xyz!"]) {
+    const r = run({ws: [[partial], [delta(value), end]]})
+    assert.equal(content(r), partial.delta + value)
+    assert.equal(r.diag.resume_dropped_bytes, 0)
+  }
+})
+test("repeated cuts without progress stop early and do not duplicate transcript", () => {
+  const r = run({ws: [[partial], [delta(suffix)], [delta(suffix)]]})
+  assert.equal(r.diag.stalled_continues, 2)
+  assert.equal(r.diag.recovery_stop, "stalled")
+  assert.equal(r.diag.resume_dropped_bytes, 2 * Buffer.byteLength(suffix))
+  assert.deepEqual(r.sent[1], r.sent[2])
+  assert.equal(content(r), partial.delta)
+})
+test("recognized read cuts resume but 499 and unrelated timeouts stop", () => {
+  for (const readError of [{message:"peer closed"}, {message:"connection reset"},
+    {code:"timeout", message:"脚本上游响应空闲超时"}]) {
+    const r = run({ws: [[text, {readError}], [delta("!"), end]]})
+    assert.equal(content(r), "hello!")
+  }
+  for (const readError of [{status:499,message:"peer closed"}, {code:"timeout",message:"other"}]) {
+    const r = run({ws: [[text, {readError}]]})
+    assert.equal(r.requests.length, 1)
+  }
+})
+test("multiple cuts settle incomplete overlaps before the next checkpoint", () => {
+  const r = run({ws: [[partial], [delta("一二")], [delta("finish"), end]]})
+  assert.equal(r.sent[2].input.at(-2).content[0].text, "一二")
+  assert.equal(content(r), partial.delta + "一二finish")
+})
+test("escaped transcript growth blocks a continuation before another connection", () => {
+  const r = run({ws: [[delta("\n".repeat(140000) + "end")]]})
+  assert.equal(r.diag.recovery_stop, "size")
+  assert.equal(r.diag.attempts, 1)
+  assert.equal(r.diag.continues, 0)
+})
+test("ten minute recovery budget never interrupts a healthy connection", () => {
+  const r = run({delay: 310000, ws: [[text, end]]})
+  assert.equal(r.diag.outcome, "finished")
+  assert.equal(r.diag.attempts, 1)
+})
+test("a suffix split into individual Unicode scalars is removed across repeated recoveries", () => {
+  const phrase = "分帧消息🌍"
+  const replay = Array.from(phrase, delta)
+  const r = run({ws: [
+    [delta("正文" + phrase)],
+    [...replay, delta("第二段" + phrase)],
+    [...replay, delta("结束"), end],
+  ]})
+  assert.equal(content(r), "正文" + phrase + "第二段" + phrase + "结束")
+  assert.equal(r.diag.resume_dropped_bytes, Buffer.byteLength(phrase) * 2)
+  assert.equal(r.diag.continues, 2)
+  assert.equal(r.diag.stalled_continues, 0)
+})
+test("a two-scalar emoji repeat does not meet the character floor", () => {
+  const pair = "🌍🌎"
+  const r = run({ws: [[delta("intro" + pair)], [delta(pair + "next"), end]]})
+  assert.equal(content(r), "intro" + pair + pair + "next")
+  assert.equal(r.diag.resume_dropped_bytes, 0)
+})
+test("idle recovery over HTTP uses the same filtering and cancellation rules", () => {
+  for (const status of [504, 499]) {
+    const first = sse(partial)
+    first.readError = {status, code:"timeout", message:"脚本上游响应空闲超时"}
+    const r = run({transport: "http-sse", http: [first, sse(...resume)]})
+    if (status === 499) {
+      assert.equal(r.output.error.status, 499)
+      assert.equal(r.requests.length, 1)
+    } else {
+      assert.equal(r.diag.continues, 1)
+      assert.equal(content(r), partial.delta + " next")
+    }
+  }
+})
+test("host classification only emits integer or null upstream codes", () => {
+  for (const [status, code, expected, kind] of [
+    [401, "unauthorized", null, "token_expired"],
+    [429, "rate_limit_exceeded", null, "quota_limited"],
+    [400, "content_filter", null, "content_blocked"],
+    [502, 1012, 1012, "fatal"], [502, "1012", 1012, "fatal"],
+    [502, undefined, null, "fatal"],
+  ]) {
+    const {output} = run({method: "classify", params: {status, body: {error: {code}}}})
+    assert.equal(output.result.kind, kind)
+    assert.equal(output.result.upstream_code, expected)
+  }
+})
+test("partial output never advises the host to replay the whole answer", () => {
+  const r = run({ws: [[partial], []], maxStreamContinues: 1})
+  assert.equal(r.output.error.code, "codex_partial_stream")
+  assert.equal(r.diag.outcome, "partial")
+  for (const body of [r.output.error, {error: r.output.error}]) {
+    const params = {status: 502, body}
+    assert.equal(run({method:"error.policy", params}).output.result.stop, true)
+    assert.equal(run({method:"retry.decision", params}).output.result.action, "stop")
+  }
+  const early = run({ws: [[]], maxStreamContinues: 0})
+  assert.equal(early.output.error.code, "codex_ws_closed")
+  assert.equal(early.diag.outcome, "rejected")
 })

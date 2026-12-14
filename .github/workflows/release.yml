@@ -52,6 +52,9 @@ jobs:
       - name: Pack
         if: steps.release.outputs.exists == 'false'
         run: ./scripts/pack.sh
+      - name: Test release WASM
+        if: steps.release.outputs.exists == 'false'
+        run: node tests/forward-wasm.mjs
       - name: Checksums
         if: steps.release.outputs.exists == 'false'
         run: ./scripts/checksum.sh
@@ -64,6 +67,12 @@ jobs:
           VERSION="${TAG#v}"
           ZIP="dist/agent2api-wasm-halo-codex-${VERSION}-wasm32-unknown-unknown.zip"
           SUM="$ZIP.sha256"
+          NOTES="docs/releases/${VERSION}.md"
+          if [[ -s "$NOTES" ]]; then
+            notes_args=(--notes-file "$NOTES")
+          else
+            notes_args=(--notes "Agent2API WASM pack \`agent2api-wasm-halo-codex\` ${VERSION}.")
+          fi
           gh release create "$TAG" "$ZIP" "$SUM" --verify-tag \
             --title "Halo Codex ${VERSION}" \
-            --notes "Agent2API WASM pack \`agent2api-wasm-halo-codex\` ${VERSION}."
+            "${notes_args[@]}"

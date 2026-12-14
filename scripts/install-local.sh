@@ -15,7 +15,7 @@ if [[ ! -f "$ZIP" ]]; then
 fi
 
 python3 - <<'PY'
-import base64, json, os, pathlib, urllib.parse, urllib.request, time
+import base64, hashlib, json, os, pathlib, urllib.parse, urllib.request, time
 
 host = os.environ["AGENT2API_HOST"].rstrip("/")
 zip_path = pathlib.Path(os.environ["HALO_CODEX_ZIP"])
@@ -40,7 +40,8 @@ if not key:
     )
 
 headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-b64 = base64.b64encode(zip_path.read_bytes()).decode()
+archive = zip_path.read_bytes()
+b64 = base64.b64encode(archive).decode()
 
 def post(url, body, timeout=120):
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers, method="POST")
@@ -49,7 +50,25 @@ def post(url, body, timeout=120):
 
 preview = post(f"{host}/api/plugins/install?preview=true", {"packB64": b64})
 pack = (preview.get("data") or preview)["preview"]
+if pack["sha256"] != hashlib.sha256(archive).hexdigest():
+    raise SystemExit("install preview SHA-256 mismatch")
 print("preview", pack["id"], pack["version"])
+
+
+def installed():
+    req = urllib.request.Request(f"{host}/api/plugins", headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as response:
+        data = json.load(response)
+    packs = (data.get("data") or data).get("packs") or []
+    return next((item for item in packs if item["id"] == pack["id"]), None)
+
+
+def generation(item):
+    return item.get("installedAt"), (item.get("startup") or {}).get("startedAt")
+
+
+before = installed()
+
 qs = urllib.parse.urlencode({
     "background": "true",
     "expected_id": pack["id"],
@@ -58,15 +77,12 @@ qs = urllib.parse.urlencode({
 })
 post(f"{host}/api/plugins/install?{qs}", {"packB64": b64})
 for _ in range(40):
-    req = urllib.request.Request(f"{host}/api/plugins", headers=headers)
-    with urllib.request.urlopen(req, timeout=30) as response:
-        data = json.load(response)
-    packs = ((data.get("data") or data).get("packs") or [])
-    current = next((item for item in packs if item["id"] == pack["id"]), None)
-    if current is None:
+    current = installed()
+    # A same-version background install can initially return the old ready instance.
+    if current is None or (before and generation(current) == generation(before)):
         time.sleep(0.4)
         continue
-    phase = current.get("startup", {}).get("phase")
+    phase = (current.get("startup") or {}).get("phase")
     print(f"v={current.get('version')} phase={phase}")
     if current.get("version") == pack["version"] and phase == "ready":
         break

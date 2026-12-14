@@ -28,6 +28,13 @@ pub fn schema() -> Value {
                 ]
             },
             {
+                "key": "maxStreamContinues",
+                "type": "number",
+                "label": "断流续写上限",
+                "minimum": 0, "maximum": MAX_CONTINUES, "default": MAX_CONTINUES,
+                "description": "纯文本断流后重新请求的次数，默认 5，设为 0 关闭。可能增加用量、延迟或重复输出。"
+            },
+            {
                 "key": "clientVersion",
                 "label": "Codex 客户端版本",
                 "type": "string",
@@ -66,6 +73,22 @@ pub fn schema() -> Value {
             }
         ]
     })
+}
+
+const MAX_CONTINUES: u8 = 5;
+
+pub fn max_stream_continues() -> u8 {
+    let Ok(value) = sdk::settings::get("maxStreamContinues") else {
+        return 0;
+    };
+    if value.is_null() {
+        return MAX_CONTINUES;
+    }
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
+        .filter(|n| n.fract() == 0.0 && (0.0..=f64::from(MAX_CONTINUES)).contains(n))
+        .unwrap_or(0.0) as u8
 }
 
 pub fn transport() -> Result<String> {

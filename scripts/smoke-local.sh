@@ -302,7 +302,8 @@ def chat(label, messages, limit, timeout=180):
     return text, record, entry
 
 
-messages = [{"role": "user", "content": "只回：ready"}]
+# Use a fresh content hash per run and reuse it for all three requests.
+messages = [{"role": "user", "content": f"冒烟测试 {time.time_ns()}。只回：ready"}]
 reply, _, _ = chat("basic", messages, 32)
 messages.extend([{"role": "assistant", "content": reply}, {"role": "user", "content": "重复上一条回答"}])
 reply, _, _ = chat("multi-turn", messages, 32)
@@ -316,6 +317,8 @@ if not 0 < target <= 3600:
 _, record, entry = chat("long stream", messages + [{"role": "user", "content":
     "请编写一份详尽的中文软件测试实战手册，共二十节，每节至少四百字。逐节讲解测试设计、具体案例、预期结果和故障排查。直接输出完整正文。"}],
     12000, max(180, int(target) + 120))
+if record.get("continues") != 0 or record.get("restarts") != 0:
+    fail("single-connection test unexpectedly used recovery")
 if record.get("attempts") != 1 or entry.get("attempts") != 1:
     fail(f"expected a single connection, plugin attempts={record.get('attempts')} host attempts={entry.get('attempts')}")
 span = (record["elapsed_ms"] - record["first_output_ms"]) / 1000

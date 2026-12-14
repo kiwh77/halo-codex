@@ -34,8 +34,16 @@ cp -f pack.json wasm.json "$OUT_DIR/"
 rm -rf "${OUT_DIR}/assets"
 cp -R assets "${OUT_DIR}/assets"
 
-# Keep pack.json entry filename aligned with zip contents.
-(cd "$OUT_DIR" && zip -q -X -r "$(basename "$ZIP")" pack.json wasm.json halo-codex.wasm assets)
+# Normalize only staging files. Use the ZIP epoch and a fixed entry order
+# so packaging the same WASM does not change the published checksum.
+(
+  cd "$OUT_DIR"
+  export TZ=UTC LC_ALL=C
+  entries=(pack.json wasm.json halo-codex.wasm assets/halo-codex.svg assets/logo.svg)
+  chmod 0644 "${entries[@]}"
+  touch -t 198001010000.00 "${entries[@]}"
+  zip -q -X "$(basename "$ZIP")" "${entries[@]}"
+)
 
 echo "built: $ZIP"
 ls -lh "$ZIP" "$WASM_DST"

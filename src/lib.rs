@@ -11,6 +11,7 @@ mod diagnostics;
 mod errors;
 mod images;
 mod models;
+mod recovery;
 mod request;
 mod stream;
 mod usage;

@@ -8,7 +8,7 @@
 //! Invariant: `data: [DONE]` is never written here. Only `chat::forward`
 //! writes it, and only after [drive] returned a [Finish].
 
-use super::{codes, errors};
+use super::{codes, errors, recovery::Recovery};
 use agent2api_wasm_sdk::{json, Error, Result, Value};
 use std::collections::BTreeMap;
 
@@ -77,6 +77,8 @@ pub struct Translator<'a, S: Sink> {
     id: String,
     tools: BTreeMap<u64, Tool>,
     max_output_bytes: usize,
+    started_at: Option<i64>,
+    pub recovery: Recovery,
     pub sink: S,
     /// Whether the client-visible stream (HTTP head + role chunk) has started.
     pub started: bool,
@@ -97,6 +99,8 @@ impl<'a, S: Sink> Translator<'a, S> {
             id,
             tools: BTreeMap::new(),
             max_output_bytes: limits.max_output_bytes,
+            started_at: None,
+            recovery: Recovery::default(),
             sink,
             started: false,
             first_output_at: None,
@@ -217,6 +221,19 @@ impl<'a, S: Sink> Translator<'a, S> {
         Ok(())
     }
 
+    fn deliver_text(&mut self, text: &str, now: i64, flush: bool) -> Result<()> {
+        let next = self.recovery.delta(text, now, flush);
+        if !next.is_empty() {
+            self.count(&next)?;
+            self.emit(json!({"content":next}), Value::Null, None, now)?;
+        }
+        Ok(())
+    }
+
+    pub fn flush_resume(&mut self, now: i64) -> Result<()> {
+        self.deliver_text("", now, true)
+    }
+
     /// Handles one upstream event. Returns the finish reason once the response completed.
     pub fn handle(&mut self, event: &Value, now: i64) -> Result<Option<Finish>> {
         if !event.is_object() {
@@ -230,10 +247,10 @@ impl<'a, S: Sink> Translator<'a, S> {
         if matches!(kind, "error" | "response.failed") {
             return Err(upstream_error(event));
         }
+        self.recovery.observe(kind, event)?;
         match kind {
             "response.output_text.delta" | "response.refusal.delta" => {
-                self.count(string(&event["delta"]))?;
-                self.emit(json!({"content":event["delta"]}), Value::Null, None, now)?;
+                self.deliver_text(string(&event["delta"]), now, false)?;
             }
             "response.reasoning_summary_text.delta" => {
                 self.count(string(&event["delta"]))?;
@@ -249,6 +266,10 @@ impl<'a, S: Sink> Translator<'a, S> {
             | "response.function_call_arguments.delta"
             | "response.custom_tool_call_input.delta" => self.tool(event, false, now)?,
             "response.completed" | "response.incomplete" => {
+                self.flush_resume(now)?;
+                if self.recovery.continues > 0 && !self.recovery.progressed() {
+                    return Err(Recovery::partial("Codex 续写没有新增正文"));
+                }
                 let finish = if kind == "response.incomplete" {
                     match string(&event["response"]["incomplete_details"]["reason"]) {
                         "max_output_tokens" => Finish::Length,
@@ -264,7 +285,7 @@ impl<'a, S: Sink> Translator<'a, S> {
                     Finish::ToolCalls
                 };
                 let usage = usage(&event["response"]["usage"]);
-                self.usage_seen = usage.is_some();
+                self.usage_seen = usage.is_some() && self.recovery.continues == 0;
                 self.emit(json!({}), json!(finish.as_str()), usage, now)?;
                 return Ok(Some(finish));
             }
@@ -317,16 +338,16 @@ pub fn drive<S: Sink>(
     now: impl Fn() -> i64,
     mut next: impl FnMut() -> Result<Value>,
 ) -> Result<Finish> {
-    let started_at = now();
+    let started_at = *translator.started_at.get_or_insert_with(&now);
     loop {
         let event = next()?;
         let at = now();
-        if let Some(finish) = translator.handle(&event, at)? {
-            return Ok(finish);
-        }
         if at.saturating_sub(started_at) > limits.max_stream_ms {
             return Err(Error::http(504, "Halo Codex 响应超过插件时长上限")
                 .with_code(codes::STREAM_DEADLINE));
+        }
+        if let Some(finish) = translator.handle(&event, at)? {
+            return Ok(finish);
         }
     }
 }
@@ -613,6 +634,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.status, Some(504));
         assert_eq!(error.code.as_deref(), Some(codes::STREAM_DEADLINE));
-        assert_eq!(stream.events, 2);
+        assert_eq!(stream.events, 1);
     }
 }
