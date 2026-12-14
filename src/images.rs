@@ -242,6 +242,10 @@ pub fn generate(params: &Value, editing: bool) -> Result<Value> {
 
     let response = http::open("POST", path, headers(&secret)?, Some(&outbound))
         .map_err(|_| uncertain("请求传输失败"))?;
+    // Never replay an image generation or edit.
+    if response.status == 401 {
+        return Err(client::login_required());
+    }
     let payload = response_payload(response.status, response.bytes(MAX_RESPONSE))?;
     pack_result(&payload)
 }

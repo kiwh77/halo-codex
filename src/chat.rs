@@ -9,6 +9,7 @@
 //!   every abnormal path returns an error and leaves the stream without [DONE].
 
 use super::{
+    auth,
     client::{self, Surface},
     codes, config, diagnostics, errors, request,
     stream::{self, Finish, Limits, Sink, Translator},
@@ -99,11 +100,26 @@ pub fn forward(body: Value, params: &Value, secret: &Value) -> Result<()> {
         check_request_size(&body, &limits)?;
         let outbound = request::request(&body, &session, websocket)?;
         diag.request_bytes = outbound.to_string().len();
-        let headers = chat_headers(secret, &request_id, websocket)?;
-        if websocket {
-            forward_ws(&outbound, headers, &mut translator, &limits)
+        let mut attempt = |credentials: &Value,
+                           translator: &mut Translator<'_, HostSink>,
+                           rejected: &mut bool| {
+            let headers = chat_headers(credentials, &request_id, websocket)?;
+            diag.attempts += 1;
+            if websocket {
+                forward_ws(&outbound, headers, translator, &limits, rejected)
+            } else {
+                forward_http(&outbound, headers, translator, &limits, rejected)
+            }
+        };
+        // Only connection establishment can request a replay. Once a
+        // WebSocket payload is sent or an SSE stream opens, never replay.
+        let mut rejected = false;
+        let first = attempt(secret, &mut translator, &mut rejected);
+        if rejected {
+            let fresh = auth::after_rejection(secret)?;
+            attempt(&fresh, &mut translator, &mut rejected)
         } else {
-            forward_http(&outbound, headers, &mut translator, &limits)
+            first
         }
     })();
 
@@ -121,9 +137,15 @@ pub fn forward(body: Value, params: &Value, secret: &Value) -> Result<()> {
             diag.outcome = diagnostics::OUTCOME_FINISHED.into();
             diag.end_reason = finish.as_str().into();
             diag.status = Some(200);
-            diagnostics::record(&diag);
             diagnostics::emit_wire(&diag);
-            sdk::stream_bytes(b"data: [DONE]\n\n")
+            let result = sdk::stream_bytes(b"data: [DONE]\n\n");
+            if let Err(error) = &result {
+                diag.outcome = diagnostics::OUTCOME_PARTIAL.into();
+                diag.status = error.status;
+                diag.end_reason = "downstream_closed".into();
+            }
+            diagnostics::record(&diag);
+            result
         }
         Err(error) => {
             diag.outcome = diagnostics::outcome_for(translator.started).into();
@@ -141,8 +163,16 @@ fn forward_ws(
     headers: Value,
     translator: &mut Translator<'_, HostSink>,
     limits: &Limits,
+    rejected: &mut bool,
 ) -> Result<Finish> {
-    let socket = WebSocket::open(client::RESPONSES_WS_URL, headers, &[])?;
+    let socket = WebSocket::open(client::RESPONSES_WS_URL, headers, &[]).map_err(|e| {
+        if e.status == Some(401) {
+            *rejected = true;
+            client::login_required()
+        } else {
+            e
+        }
+    })?;
     socket.send_text(&outbound.to_string())?;
     stream::drive(translator, limits, sdk::now, || {
         let frame = socket.read()?;
@@ -179,12 +209,17 @@ fn forward_http(
     mut headers: Value,
     translator: &mut Translator<'_, HostSink>,
     limits: &Limits,
+    rejected: &mut bool,
 ) -> Result<Finish> {
     headers["Content-Type"] = json!("application/json");
     headers["Accept"] = json!("text/event-stream");
     headers["Cache-Control"] = json!("no-cache");
     let mut response = http::open("POST", client::RESPONSES_URL, headers, Some(outbound))?;
     let status = response.status;
+    if status == 401 {
+        *rejected = true;
+        return Err(client::login_required());
+    }
     let content_type = response.headers["content-type"]
         .as_str()
         .or_else(|| response.headers["Content-Type"].as_str())

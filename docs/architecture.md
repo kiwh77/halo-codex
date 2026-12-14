@@ -21,8 +21,14 @@
 | `config.rs` | 设置 schema 与读取 | 是 |
 
 依赖方向：`lib → {account, auth, chat, models, usage, images, diagnostics, codes}`；
-`chat → {request, stream, client, diagnostics, errors, codes, config}`；
+`chat → {auth, request, stream, client, diagnostics, errors, codes, config}`；
 `stream → {errors, codes}`；`client → {config, codes}`。`stream`、`codes`、`errors` 不依赖任何有 I/O 的模块。
+
+## 凭据失效与重试
+
+`auth::credentials` 在返回缓存凭据前校验访问令牌、账号标识和过期时间。自动续期遇到临时故障时，只能沿用仍有效的凭据。明确失效的 refresh token、无法续期的过期凭据和重复的认证拒绝都返回 401 `codex_login_required`。
+
+模型目录和用量主请求收到 HTTP 401，或对话在 WebSocket 握手或 HTTP 响应头阶段收到 401 时，插件在账号锁内检查身份与被拒绝的令牌。并发请求已续期时复用新令牌，身份变化时返回 409。只有拿到不同的有效令牌才重试一次。已经发送至 WebSocket 的请求、已开始的 SSE 流和图片请求均不重放。诊断字段 `attempts` 统计对话上游连接尝试次数。
 
 ## 对话请求生命周期
 
@@ -61,5 +67,7 @@ cargo fmt --all -- --check
 cargo test --locked --all-targets
 cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
 ./scripts/pack.sh
+node tests/forward-wasm.mjs  # 模拟宿主，调用实际 WASM ABI
+./scripts/install-local.sh
 ./scripts/smoke-local.sh   # 提交/发布前必须通过
 ```

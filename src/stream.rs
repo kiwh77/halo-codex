@@ -297,6 +297,9 @@ pub fn upstream_error(event: &Value) -> Error {
         .filter(|s| (400..600).contains(s))
         .unwrap_or(502) as u16;
     let class = errors::classify(status, err);
+    if class["kind"] == "token_expired" {
+        return Error::http(401, "Codex 登录已失效，请重新授权").with_code(codes::LOGIN_REQUIRED);
+    }
     Error::http(
         class["status"].as_u64().unwrap_or(status as u64) as u16,
         class["message"].as_str().unwrap_or("Halo Codex 请求失败"),

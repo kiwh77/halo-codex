@@ -107,10 +107,11 @@ pub fn classify(status: u16, body: &Value) -> Value {
                 | "token_expired"
                 | codes::LOGIN_REQUIRED
         )
-        || lower.contains("login") && lower.contains("expir")
-        || lower.contains("unauthorized")
-        || lower.contains("authentication")
-        || lower.contains("access token")
+        || (!matches!(status, 403 | 429)
+            && code.is_empty()
+            && (lower == "unauthorized"
+                || lower.contains("access token expired")
+                || lower.contains("invalid access token")))
     {
         return json!({
             "kind": "token_expired",

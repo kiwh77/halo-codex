@@ -1,4 +1,4 @@
-use super::account;
+use super::{account, client};
 use agent2api_wasm_sdk::{
     self as sdk, http, json, login,
     state::{self, Scope},
@@ -49,7 +49,12 @@ fn post_json(url: &str, value: Value) -> Result<(u16, Value)> {
         Some(&value),
     )?;
     let status = response.status;
-    let body = response.json().unwrap_or(Value::Null);
+    // Response::json discards OAuth error bodies on non-2xx responses.
+    let body = response
+        .bytes(4 * 1024 * 1024)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null);
     Ok((status, body))
 }
 
@@ -201,27 +206,56 @@ fn can_use_current(force: bool, secret: &Value, status: Option<u16>, now: i64) -
 pub fn expiring(params: &Value) -> Result<bool> {
     let account = sdk::account()?;
     let secret = &account["secret"];
-    Ok(secret["refreshToken"].is_string() && due(secret, sdk::expiring_lead(params, LEAD)))
+    Ok(refresh_token(secret).is_some() && due(secret, sdk::expiring_lead(params, LEAD)))
+}
+
+fn refresh_token(secret: &Value) -> Option<&str> {
+    secret["refreshToken"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn checked(secret: Value) -> Result<Value> {
+    client::login(&secret)?;
+    Ok(secret)
 }
 
 pub fn credentials(force: bool) -> Result<Value> {
+    load(force, None)
+}
+
+// Compare against the token actually rejected, even if another request
+// refreshed the account before we acquired its lock.
+pub fn after_rejection(rejected: &Value) -> Result<Value> {
+    let next = load(true, Some(rejected))?;
+    if next["accessToken"] == rejected["accessToken"] {
+        return Err(client::login_required());
+    }
+    Ok(next)
+}
+
+fn load(force: bool, rejected: Option<&Value>) -> Result<Value> {
     let mut initial = sdk::account()?;
     let secret = initial
         .as_object_mut()
         .and_then(|record| record.remove("secret"))
-        .ok_or_else(|| Error::http(401, "Codex 未登录"))?;
-    if !force && (!due(&secret, LEAD) || !secret["refreshToken"].is_string()) {
-        return Ok(secret);
+        .ok_or_else(client::login_required)?;
+    if !force && (!due(&secret, LEAD) || refresh_token(&secret).is_none()) {
+        return checked(secret);
     }
     let _lock = AccountLock::acquire()?;
     let account = sdk::account()?;
     let current = &account["secret"];
-    if current["accessToken"] != secret["accessToken"] || !force && !due(current, LEAD) {
-        return Ok(current.clone());
+    let expected = rejected.unwrap_or(&secret);
+    if current["identity"] != expected["identity"] || current["accountId"] != expected["accountId"]
+    {
+        return Err(Error::http(409, "Codex 账号身份已变化"));
     }
-    let token = current["refreshToken"]
-        .as_str()
-        .ok_or_else(|| Error::http(401, "请重新授权 Codex"))?;
+    if current["accessToken"] != expected["accessToken"] || !force && !due(current, LEAD) {
+        return checked(current.clone());
+    }
+    let token = refresh_token(current).ok_or_else(client::login_required)?;
     let refresh = post_json(
         TOKEN,
         json!({"grant_type":"refresh_token","client_id":CLIENT,"refresh_token":token}),
@@ -230,17 +264,32 @@ pub fn credentials(force: bool) -> Result<Value> {
         if (200..300).contains(&status) {
             Ok(tokens)
         } else {
-            Err(auth_http_error(
-                status,
-                "Codex 登录续期失败，请重新授权",
-                &tokens,
-            ))
+            let code = tokens["error"]["code"]
+                .as_str()
+                .or_else(|| tokens["error"].as_str());
+            if status == 401
+                || (matches!(status, 400 | 403)
+                    && matches!(
+                        code,
+                        Some(
+                            "invalid_grant"
+                                | "invalid_refresh_token"
+                                | "refresh_token_expired"
+                                | "refresh_token_revoked"
+                                | "refresh_token_reused"
+                        )
+                    ))
+            {
+                Err(client::login_required())
+            } else {
+                Err(auth_http_error(status, "Codex 登录续期失败", &tokens))
+            }
         }
     });
     let tokens = match refresh {
         Ok(tokens) => tokens,
         Err(error) if can_use_current(force, current, error.status, sdk::now()) => {
-            return Ok(current.clone());
+            return checked(current.clone());
         }
         Err(error) => return Err(error),
     };
@@ -256,6 +305,26 @@ pub fn credentials(force: bool) -> Result<Value> {
         return Err(Error::http(409, "保存 Codex 续期凭据失败"));
     }
     Ok(new)
+}
+
+/// Only replay a read after an explicit upstream 401. Keep the successful
+/// credential for the caller's post-read account consistency check.
+pub fn read_json(
+    secret: &mut Value,
+    url: &str,
+    headers: impl Fn(client::Login<'_>) -> Result<Value>,
+) -> Result<Value> {
+    for attempt in 0..=1 {
+        let response = http::open("GET", url, headers(client::login(secret)?)?, None)?;
+        if response.status != 401 {
+            return response.json();
+        }
+        drop(response);
+        if attempt == 0 {
+            *secret = after_rejection(secret)?;
+        }
+    }
+    Err(client::login_required())
 }
 
 #[cfg(test)]

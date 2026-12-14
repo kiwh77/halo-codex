@@ -23,6 +23,8 @@ jobs:
         run: cargo test --locked --all-targets
       - name: Pack
         run: ./scripts/pack.sh
+      - name: WASM integration tests
+        run: node tests/forward-wasm.mjs
       - name: Assert pack artifact
         run: |
           ./scripts/checksum.sh

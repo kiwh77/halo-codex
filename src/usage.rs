@@ -99,15 +99,12 @@ fn merge_subscription(report: &mut Value, extra: Option<Value>) {
 }
 
 pub fn query() -> Result<Value> {
-    let credentials = auth::credentials(false)?;
-    let access = credentials["accessToken"]
-        .as_str()
-        .ok_or_else(|| Error::http(401, "请重新授权 Codex"))?;
-    let account = credentials["accountId"]
-        .as_str()
-        .ok_or_else(|| Error::http(401, "Codex 凭据缺少账号标识"))?;
-    let report = http::open("GET", client::USAGE_URL, headers(access, account), None)?.json()?;
-    let subscription = subscription_info(access, account);
+    let mut credentials = auth::credentials(false)?;
+    let report = auth::read_json(&mut credentials, client::USAGE_URL, |login| {
+        Ok(headers(login.token, login.account))
+    })?;
+    let login = client::login(&credentials)?;
+    let subscription = subscription_info(login.token, login.account);
     let current = sdk::account()?;
     if current["secret"]["accessToken"] != credentials["accessToken"]
         || current["secret"]["identity"] != credentials["identity"]

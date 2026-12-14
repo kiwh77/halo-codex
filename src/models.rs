@@ -2,7 +2,7 @@
 
 use super::{auth, client, config, images, PROVIDER};
 use agent2api_wasm_sdk::{
-    self as sdk, http, json,
+    self as sdk, json,
     state::{self, Scope},
     Error, Result, Value,
 };
@@ -136,16 +136,7 @@ pub fn list(params: &Value) -> Result<Value> {
 }
 
 pub fn refresh(params: &Value) -> Result<Value> {
-    let credentials = match auth::credentials(false) {
-        Ok(value) => value,
-        Err(error) => {
-            return Ok(json!({
-                "refreshed": false,
-                "message": error.message,
-                "count": fallback().as_array().map(Vec::len).unwrap_or(0)
-            }));
-        }
-    };
+    let mut credentials = auth::credentials(false)?;
     let previous = cached_for(&credentials).unwrap_or_else(|| catalog(fallback(), false, 0));
     let age = sdk::now().saturating_sub(previous["meta"]["refreshed_at"].as_i64().unwrap_or(0));
     if params["force"] != true && previous["meta"]["remote"] == true && (0..TTL).contains(&age) {
@@ -154,22 +145,15 @@ pub fn refresh(params: &Value) -> Result<Value> {
         ));
     }
 
-    let access = credentials["accessToken"]
-        .as_str()
-        .ok_or_else(|| Error::http(401, "请重新授权 Codex"))?;
-    let account_id = credentials["accountId"]
-        .as_str()
-        .ok_or_else(|| Error::http(401, "Codex 凭据缺少账号标识"))?;
     let client_version = config::client_version()?;
     let url = format!("{}?client_version={client_version}", client::MODELS_URL);
-    let login = client::Login {
-        token: access,
-        account: account_id,
-    };
-    let mut headers = client::headers(login, client::Surface::Backend)?;
-    headers["Accept"] = json!("application/json");
-    let report = match http::open("GET", &url, headers, None).and_then(|response| response.json()) {
+    let report = match auth::read_json(&mut credentials, &url, |login| {
+        let mut headers = client::headers(login, client::Surface::Backend)?;
+        headers["Accept"] = json!("application/json");
+        Ok(headers)
+    }) {
         Ok(value) => value,
+        Err(error) if matches!(error.status, Some(401 | 409)) => return Err(error),
         Err(error) => {
             return Ok(json!({
                 "refreshed": false,

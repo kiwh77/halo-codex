@@ -34,15 +34,18 @@ pub struct Login<'a> {
     pub account: &'a str,
 }
 
-fn login_required() -> Error {
-    Error::http(401, "Codex 登录已过期").with_code(codes::LOGIN_REQUIRED)
+pub fn login_required() -> Error {
+    Error::http(401, "Codex 登录已失效，请重新授权").with_code(codes::LOGIN_REQUIRED)
 }
 
 /// Validates a stored secret at `now`; expired or partial logins are 401 `codex_login_required`.
 pub fn login_at(secret: &Value, now: i64) -> Result<Login<'_>> {
     let token = secret["accessToken"].as_str().unwrap_or_default();
     let account = secret["accountId"].as_str().unwrap_or_default();
-    if token.is_empty() || account.is_empty() || secret["expiresAt"].as_i64().unwrap_or(0) <= now {
+    if token.trim().is_empty()
+        || account.trim().is_empty()
+        || secret["expiresAt"].as_i64().unwrap_or(0) <= now
+    {
         return Err(login_required());
     }
     Ok(Login { token, account })

@@ -23,16 +23,17 @@ Provider id：`halo-codex`。许可证：AGPL-3.0-only。
 ```bash
 ./scripts/pack.sh
 ./scripts/checksum.sh
+node tests/forward-wasm.mjs   # Node.js 20+，模拟宿主，无需账号
 export AGENT2API_API_KEY=...   # 也可使用本机已配置的 Agent2API API key
 ./scripts/install-local.sh
-./scripts/smoke-local.sh       # 真实账号：模型刷新 + 用量 + 短对话 + gpt-6-luna ≥40s 长测
+./scripts/smoke-local.sh       # 真实账号：模型刷新 + 用量 + 短对话 + 多轮 + 单连接长测
 ```
 
 产物为 `dist/agent2api-wasm-halo-codex-<version>-wasm32-unknown-unknown.zip` 和同名 `.sha256` 文件。
 
 在 Agent2API 的「插件 → 更多操作 → 从 GitHub 仓库安装…」中输入 `postbiancheng/halo-codex` 即可安装。也可在 [GitHub Releases](https://github.com/postbiancheng/halo-codex/releases) 下载后，通过 Agent2API 插件页面安装 ZIP。
 
-**提交 / 推送 / 打 tag / Release 前必须先通过 `smoke-local.sh`。** 仅单元测试或插件 `ready` 不算过关。长测时长可用 `HALO_CODEX_LUNA_LONG_SECONDS` 覆盖（默认 40）。
+**提交 / 推送 / 打 tag / Release 前必须先通过 `smoke-local.sh`。** 仅单元测试或插件 `ready` 不算过关。默认模型为 `gpt-6-luna`，可用 `HALO_CODEX_SMOKE_MODEL` 指定其他已配置的对话模型。每次请求都核对宿主记录中的提供商和账号。单连接长测从首次输出开始计时，默认 40 秒，可用 `HALO_CODEX_LUNA_LONG_SECONDS` 覆盖。提前正常结束会报告 `SMOKE INCOMPLETE` 并退出 3，不能算验收通过。详见[验收记录](docs/verification.md)。
 
 ## 工程化
 
@@ -41,13 +42,16 @@ export AGENT2API_API_KEY=...   # 也可使用本机已配置的 Agent2API API ke
 - 推送 `main` 和提交 PR 会运行构建检查。发版前对齐 `Cargo.toml`、`Cargo.lock` 和 `pack.json` 的版本，确认候选包冒烟通过，再推送对应标签。
 
 ```bash
-git tag v0.2.11
-git push origin v0.2.11
+VERSION="$(jq -r .version pack.json)"
+git tag "v$VERSION"
+git push origin "v$VERSION"
 ```
 
 发行工作流会先检查标签对应的提交，再上传 ZIP 与 `.sha256`。
 
 ## 版本摘要
+
+- **0.2.12（候选）**：统一失效凭据处理，对明确的认证拒绝限制重试次数。增加 WASM 集成回归、实际路由核对和单连接时长验收。
 
 - **0.2.11**：按 halo-cursor 分层重构（ABI / 账号 / 请求翻译 / 纯流状态机 / 传输 / 诊断 / 错误码），统一上游请求头；仅正常完成写 `[DONE]`；请求 16 MiB（与宿主单次调用上限一致）、输出 8 MiB、单流 1 小时上限；新增 `diagnostics.recent`、`errors.codes` 管理动作与 SSE 诊断注释。架构见 [docs/architecture.md](docs/architecture.md)。
 - **0.2.10**：统一 Rust 1.100.0 和锁定构建；覆盖乱序工具事件、结束帧、凭据格式、模型上下文上限、空额度响应和图片地址校验。
