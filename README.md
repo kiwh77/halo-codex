@@ -59,6 +59,7 @@ git push origin "v$VERSION"
 
 ## 版本摘要
 
+- **0.2.14**：默认 `clientVersion` 跟到当前主流 Codex CLI `0.177.4`（与 `~/.codex/models_cache.json` / npm `@openai/codex` 对齐）；设置里仍可手动覆盖。冒烟 UA 同步该版本。
 - **[0.2.13](docs/releases/0.2.13.md)**：参考 halo-cursor 的断流续写，支持最多 5 次恢复、跨帧去重、退避和无进展检测。
 
 - **0.2.12（随 0.2.13 交付）**：统一失效凭据处理，对明确的认证拒绝限制重试次数。增加 WASM 集成回归、实际路由核对和单连接时长验收。

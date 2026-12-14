@@ -39,9 +39,10 @@ if not key:
     raise SystemExit(2)
 
 # Match Agent2API builtin Codex client catalog (product token in UA).
+# Keep the version segment aligned with src/config.rs DEFAULT_CLIENT_VERSION.
 CLIENT_UA = os.environ.get(
     "HALO_CODEX_SMOKE_UA",
-    "codex_cli_rs/0.160.1 (Halo-Codex-smoke; darwin)",
+    f"codex_cli_rs/0.177.4 (Halo-Codex-smoke-{os.getpid()}; darwin)",
 )
 H = {
     "Authorization": f"Bearer {key}",
@@ -259,6 +260,61 @@ ok(
     f"credits={bool(last.get('credits'))}"
 )
 
+# Host rotate/sticky can land gpt-6-luna on another provider (e.g. halo-cursor).
+# Temporarily disable competing enabled accounts that advertise the same model.
+paused = []
+
+
+def competing_accounts(target_model):
+    status, groups = call("GET", "/api/routing/groups")
+    if status != 200:
+        fail(f"routing.groups HTTP {status}: {groups}")
+    catalog = ((groups.get("data") or groups).get("catalog") or [])
+    rivals = {
+        item.get("provider")
+        for item in catalog
+        if item.get("model") == target_model
+        and item.get("enabled")
+        and item.get("provider")
+        and item.get("provider") != PROVIDER
+        and (item.get("accountCount") or 0) > 0
+    }
+    if not rivals:
+        return []
+    status, rows = call("GET", "/api/accounts?includeHidden=true")
+    if status != 200:
+        fail(f"accounts for route pin HTTP {status}: {rows}")
+    return [
+        item
+        for item in ((rows.get("data") or rows).get("accounts") or [])
+        if item.get("enabled") and item.get("provider") in rivals
+    ]
+
+
+def pause_competitors(target_model):
+    for item in competing_accounts(target_model):
+        status, body = call("PATCH", f"/api/accounts/{item['id']}", {"enabled": False})
+        if status != 200:
+            fail(f"disable competitor {item.get('provider')} HTTP {status}: {body}")
+        paused.append(item["id"])
+        ok(f"paused competitor {item.get('provider')} for model {target_model}")
+
+
+def restore_competitors():
+    while paused:
+        account = paused.pop()
+        status, body = call("PATCH", f"/api/accounts/{account}", {"enabled": True})
+        if status != 200:
+            print(
+                f"WARN: re-enable {account} HTTP {status}: {body}",
+                file=sys.stderr,
+            )
+        else:
+            ok(f"restored competitor account {account}")
+
+
+pause_competitors(model)
+
 def host_entry(ua):
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
@@ -302,29 +358,52 @@ def chat(label, messages, limit, timeout=180):
     return text, record, entry
 
 
-# Use a fresh content hash per run and reuse it for all three requests.
-messages = [{"role": "user", "content": f"冒烟测试 {time.time_ns()}。只回：ready"}]
-reply, _, _ = chat("basic", messages, 32)
-messages.extend([{"role": "assistant", "content": reply}, {"role": "user", "content": "重复上一条回答"}])
-reply, _, _ = chat("multi-turn", messages, 32)
-# Preserve the first user message for hosts with content-based session affinity.
-# The long test still opens a new stream and uses only its own diagnostics.
-messages.append({"role": "assistant", "content": reply})
+try:
+    # Use a fresh content hash per run and reuse it for all three requests.
+    messages = [{"role": "user", "content": f"冒烟测试 {time.time_ns()}。只回：ready"}]
+    reply, _, _ = chat("basic", messages, 32)
+    messages.extend(
+        [{"role": "assistant", "content": reply}, {"role": "user", "content": "重复上一条回答"}]
+    )
+    reply, _, _ = chat("multi-turn", messages, 32)
+    # Preserve the first user message for hosts with content-based session affinity.
+    # The long test still opens a new stream and uses only its own diagnostics.
+    messages.append({"role": "assistant", "content": reply})
 
-target = float(os.environ.get("HALO_CODEX_LUNA_LONG_SECONDS", "40"))
-if not 0 < target <= 3600:
-    fail("long stream target must be in (0, 3600]")
-_, record, entry = chat("long stream", messages + [{"role": "user", "content":
-    "请编写一份详尽的中文软件测试实战手册，共二十节，每节至少四百字。逐节讲解测试设计、具体案例、预期结果和故障排查。直接输出完整正文。"}],
-    12000, max(180, int(target) + 120))
-if record.get("continues") != 0 or record.get("restarts") != 0:
-    fail("single-connection test unexpectedly used recovery")
-if record.get("attempts") != 1 or entry.get("attempts") != 1:
-    fail(f"expected a single connection, plugin attempts={record.get('attempts')} host attempts={entry.get('attempts')}")
-span = (record["elapsed_ms"] - record["first_output_ms"]) / 1000
-if span < target:
-    print(f"SMOKE INCOMPLETE: single stream ended after {span:.1f}s (target {target:.1f}s)", file=sys.stderr)
-    raise SystemExit(3)
-ok(f"single stream {span:.1f}s from first output, one attempt")
-print("SMOKE PASS")
+    target = float(os.environ.get("HALO_CODEX_LUNA_LONG_SECONDS", "40"))
+    if not 0 < target <= 3600:
+        fail("long stream target must be in (0, 3600]")
+    _, record, entry = chat(
+        "long stream",
+        messages
+        + [
+            {
+                "role": "user",
+                "content": (
+                    "请编写一份详尽的中文软件测试实战手册，共二十节，每节至少四百字。"
+                    "逐节讲解测试设计、具体案例、预期结果和故障排查。直接输出完整正文。"
+                ),
+            }
+        ],
+        12000,
+        max(180, int(target) + 120),
+    )
+    if record.get("continues") != 0 or record.get("restarts") != 0:
+        fail("single-connection test unexpectedly used recovery")
+    if record.get("attempts") != 1 or entry.get("attempts") != 1:
+        fail(
+            f"expected a single connection, plugin attempts={record.get('attempts')} "
+            f"host attempts={entry.get('attempts')}"
+        )
+    span = (record["elapsed_ms"] - record["first_output_ms"]) / 1000
+    if span < target:
+        print(
+            f"SMOKE INCOMPLETE: single stream ended after {span:.1f}s (target {target:.1f}s)",
+            file=sys.stderr,
+        )
+        raise SystemExit(3)
+    ok(f"single stream {span:.1f}s from first output, one attempt")
+    print("SMOKE PASS")
+finally:
+    restore_competitors()
 PY

@@ -2,8 +2,10 @@ use agent2api_wasm_sdk::{self as sdk, json, Result, Value};
 
 pub const TRANSPORT_WS: &str = "websocket";
 pub const TRANSPORT_HTTP: &str = "http-sse";
-/// Matches the user's current local Codex models cache (`~/.codex/models_cache.json`).
-pub const DEFAULT_CLIENT_VERSION: &str = "0.171.0";
+/// Mainstream Codex CLI semver (`originator/version` and `?client_version=`). Prefer a
+/// version that matches `~/.codex/models_cache.json` / current `@openai/codex`. Bumped at
+/// release time to track the current mainstream CLI; users can still override in settings.
+pub const DEFAULT_CLIENT_VERSION: &str = "0.177.4";
 /// Catalog / usage identity; chat WebSocket historically used `pi` and stays that way unless overridden.
 pub const DEFAULT_ORIGINATOR: &str = "codex_cli_rs";
 pub const DEFAULT_CHAT_ORIGINATOR: &str = "pi";
@@ -43,7 +45,7 @@ pub fn schema() -> Value {
                 "empty_is_default": true,
                 "max_length": 32,
                 "pattern": "^[0-9]+(\\.[0-9]+){1,3}([.-][0-9A-Za-z]+)*$",
-                "description": "用于 GET /codex/models 的 client_version，请与本机 Codex 客户端一致。"
+                "description": "上报给 Codex 的 client_version / User-Agent 版本段，建议与本机 Codex CLI（models_cache）一致；发版时会跟到主流版本，仍可在此覆盖。"
             },
             {
                 "key": "originator",
