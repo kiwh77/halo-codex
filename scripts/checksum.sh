@@ -6,7 +6,7 @@ cd "$ROOT"
 
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 NAME="$(sed -n 's/^ *"id": "\(.*\)".*/\1/p' pack.json | head -1)"
-ZIP="${ROOT}/dist/${NAME}-${VERSION}.zip"
+ZIP="${ROOT}/dist/${NAME}-${VERSION}-wasm32-unknown-unknown.zip"
 
 if [[ ! -f "$ZIP" ]]; then
   echo "missing pack zip: $ZIP" >&2

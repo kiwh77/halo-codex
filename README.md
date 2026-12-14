@@ -28,7 +28,9 @@ export AGENT2API_API_KEY=...   # 也可使用本机已配置的 Agent2API API ke
 ./scripts/smoke-local.sh       # 真实账号：模型刷新 + 用量 + 短对话 + gpt-6-luna ≥40s 长测
 ```
 
-产物为 `dist/agent2api-wasm-halo-codex-<version>.zip` 和同名 `.sha256` 文件。也可在 [GitHub Releases](https://github.com/postbiancheng/halo-codex/releases) 下载后，通过 Agent2API 插件页面安装 ZIP。
+产物为 `dist/agent2api-wasm-halo-codex-<version>-wasm32-unknown-unknown.zip` 和同名 `.sha256` 文件。
+
+在 Agent2API 的「插件 → 更多操作 → 从 GitHub 仓库安装…」中输入 `postbiancheng/halo-codex` 即可安装。也可在 [GitHub Releases](https://github.com/postbiancheng/halo-codex/releases) 下载后，通过 Agent2API 插件页面安装 ZIP。
 
 **提交 / 推送 / 打 tag / Release 前必须先通过 `smoke-local.sh`。** 仅单元测试或插件 `ready` 不算过关。长测时长可用 `HALO_CODEX_LUNA_LONG_SECONDS` 覆盖（默认 40）。
 

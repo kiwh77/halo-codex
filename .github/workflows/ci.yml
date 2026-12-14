@@ -26,10 +26,12 @@ jobs:
       - name: Assert pack artifact
         run: |
           ./scripts/checksum.sh
+          VERSION="$(jq -er '.version' pack.json)"
+          ZIP="agent2api-wasm-halo-codex-${VERSION}-wasm32-unknown-unknown.zip"
           cd dist
-          sha256sum --check agent2api-wasm-halo-codex-*.zip.sha256
-          unzip -tq agent2api-wasm-halo-codex-*.zip
-          entries="$(unzip -Z1 agent2api-wasm-halo-codex-*.zip)"
+          sha256sum --check "$ZIP.sha256"
+          unzip -tq "$ZIP"
+          entries="$(unzip -Z1 "$ZIP")"
           for entry in pack.json wasm.json halo-codex.wasm assets/logo.svg; do
             grep -Fxq "$entry" <<< "$entries"
           done

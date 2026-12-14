@@ -6,7 +6,7 @@ cd "$ROOT"
 
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 NAME="$(sed -n 's/^ *"id": "\(.*\)".*/\1/p' pack.json | head -1)"
-ZIP="${ROOT}/dist/${NAME}-${VERSION}.zip"
+ZIP="${ROOT}/dist/${NAME}-${VERSION}-wasm32-unknown-unknown.zip"
 export AGENT2API_HOST="${AGENT2API_HOST:-http://127.0.0.1:3065}"
 export HALO_CODEX_ZIP="$ZIP"
 

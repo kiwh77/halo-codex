@@ -31,14 +31,14 @@ jobs:
             echo "tag $TAG does not match Cargo.toml version v$VERSION" >&2
             exit 1
           fi
-          ZIP="agent2api-wasm-halo-codex-${VERSION}.zip"
-          if release="$(gh release view "$TAG" --json isDraft,assets 2>&1)"; then
+          ZIP="agent2api-wasm-halo-codex-${VERSION}-wasm32-unknown-unknown.zip"
+          if release="$(gh release view "$TAG" --json isDraft,isPrerelease,assets 2>&1)"; then
             if ! jq -e --arg zip "$ZIP" --arg sum "$ZIP.sha256" '
-              (.isDraft == false) and
+              (.isDraft == false and .isPrerelease == false) and
               any(.assets[]; .name == $zip and .size > 0) and
               any(.assets[]; .name == $sum and .size > 0)
             ' <<< "$release" > /dev/null; then
-              echo "Existing release $TAG is a draft or is missing an expected asset" >&2
+              echo "Existing release $TAG is a draft, is a prerelease, or is missing an expected asset" >&2
               exit 1
             fi
             echo "Release $TAG already contains the ZIP and checksum. Skipping publication."
@@ -62,8 +62,8 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           VERSION="${TAG#v}"
-          ZIP="dist/agent2api-wasm-halo-codex-${VERSION}.zip"
-          SUM="dist/agent2api-wasm-halo-codex-${VERSION}.zip.sha256"
+          ZIP="dist/agent2api-wasm-halo-codex-${VERSION}-wasm32-unknown-unknown.zip"
+          SUM="$ZIP.sha256"
           gh release create "$TAG" "$ZIP" "$SUM" --verify-tag \
             --title "Halo Codex ${VERSION}" \
             --notes "Agent2API WASM pack \`agent2api-wasm-halo-codex\` ${VERSION}."
